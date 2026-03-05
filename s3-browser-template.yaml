@@ -1,0 +1,417 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  S3 Browser - A simple web UI to browse, search, upload, download, and manage S3 buckets and objects.
+  Deploys a static website on S3/CloudFront with a Lambda API backend. No public S3 access.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Required
+        Parameters:
+          - StackPrefix
+      - Label:
+          default: Custom Domain (Optional)
+        Parameters:
+          - DomainName
+          - HostedZoneId
+    ParameterLabels:
+      StackPrefix:
+        default: Stack Prefix (used for naming resources)
+      DomainName:
+        default: Custom Domain Name (leave empty to use CloudFront URL)
+      HostedZoneId:
+        default: Route53 Hosted Zone ID (required if using custom domain)
+
+Parameters:
+  StackPrefix:
+    Type: String
+    Default: s3-browser
+    Description: Prefix for all resource names. Must be lowercase, no spaces.
+    AllowedPattern: '[a-z0-9-]+'
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain (e.g. s3browser.example.com). Leave empty to skip.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route53 Hosted Zone ID. Required only if DomainName is provided.
+  WebsiteSourceURL:
+    Type: String
+    Default: https://s3browser.vinodaws.people.aws.dev/dist
+    Description: URL where website files are hosted. Do not change unless self-hosting.
+
+Conditions:
+  HasCustomDomain: !Not [!Equals [!Ref DomainName, '']]
+
+Resources:
+  # ---- S3 Website Bucket ----
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${StackPrefix}-site-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ---- CloudFront ----
+  OAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${StackPrefix}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Condition: HasCustomDomain
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  CDN:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Aliases: !If
+          - HasCustomDomain
+          - [!Ref DomainName]
+          - !Ref 'AWS::NoValue'
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref Certificate
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: S3
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: API
+            DomainName: !Sub '${Api}.execute-api.${AWS::Region}.amazonaws.com'
+            OriginPath: /prod
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+        DefaultCacheBehavior:
+          TargetOriginId: S3
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+          Compress: true
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: API
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            ForwardedValues:
+              QueryString: true
+              Cookies:
+                Forward: none
+            DefaultTTL: 0
+            MinTTL: 0
+            MaxTTL: 0
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_100
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${WebsiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CDN}'
+
+  DNSRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCustomDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt CDN.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+
+  # ---- IAM Role ----
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListAllMyBuckets, s3:GetBucketLocation, cloudwatch:GetMetricData, cloudwatch:ListMetrics]
+                Resource: '*'
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetObject, s3:PutObject, s3:DeleteObject, s3:DeleteBucket, s3:CreateBucket, s3:GetBucketCors, s3:PutBucketCors, s3:GetIntelligentTieringConfiguration, s3:PutIntelligentTieringConfiguration]
+                Resource: ['arn:aws:s3:::*', 'arn:aws:s3:::*/*']
+
+  # ---- API Lambda ----
+  ApiFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${StackPrefix}-api'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json, boto3
+          from datetime import datetime, timedelta, timezone
+          s3 = boto3.client('s3')
+          cw = boto3.client('cloudwatch')
+          H = {'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,PUT,DELETE,OPTIONS','Access-Control-Allow-Headers':'Content-Type','Content-Type':'application/json'}
+          def r(c, b): return {'statusCode':c,'headers':H,'body':json.dumps(b,default=str)}
+          def get_metrics(buckets):
+            now = datetime.now(timezone.utc); start = now - timedelta(days=2)
+            total_size = 0; total_objects = 0; queries = []
+            for i, b in enumerate(buckets):
+              queries.append({'Id':f's{i}','MetricStat':{'Metric':{'Namespace':'AWS/S3','MetricName':'BucketSizeBytes','Dimensions':[{'Name':'BucketName','Value':b['Name']},{'Name':'StorageType','Value':'StandardStorage'}]},'Period':86400,'Stat':'Average'},'ReturnData':True})
+              queries.append({'Id':f'o{i}','MetricStat':{'Metric':{'Namespace':'AWS/S3','MetricName':'NumberOfObjects','Dimensions':[{'Name':'BucketName','Value':b['Name']},{'Name':'StorageType','Value':'AllStorageTypes'}]},'Period':86400,'Stat':'Average'},'ReturnData':True})
+              if len(queries) >= 500:
+                for mr in cw.get_metric_data(MetricDataQueries=queries,StartTime=start,EndTime=now)['MetricDataResults']:
+                  if mr.get('Values'):
+                    if mr['Id'][0]=='s': total_size += mr['Values'][0]
+                    else: total_objects += int(mr['Values'][0])
+                queries = []
+            if queries:
+              for mr in cw.get_metric_data(MetricDataQueries=queries,StartTime=start,EndTime=now)['MetricDataResults']:
+                if mr.get('Values'):
+                  if mr['Id'][0]=='s': total_size += mr['Values'][0]
+                  else: total_objects += int(mr['Values'][0])
+            return {'totalBuckets':len(buckets),'totalObjects':total_objects,'totalSize':total_size}
+          def lambda_handler(event, context):
+            path = event.get('pathParameters',{}).get('proxy','')
+            method = event.get('httpMethod','GET')
+            qs = event.get('queryStringParameters') or {}
+            body = {}
+            if event.get('body'):
+              try: body = json.loads(event['body'])
+              except: body = {}
+            if method == 'OPTIONS': return r(200, {})
+            try:
+              if path == 'metrics' and method == 'GET':
+                buckets = s3.list_buckets().get('Buckets',[])
+                return r(200, get_metrics(buckets))
+              if path == 'buckets/search' and method == 'GET':
+                q = (qs.get('q','') or '').lower()
+                res = s3.list_buckets()
+                return r(200, {'Buckets':[{'Name':b['Name'],'CreationDate':b['CreationDate'].isoformat()} for b in res.get('Buckets',[]) if q in b['Name'].lower()][:50]})
+              if path == 'buckets' and method == 'POST':
+                name = body.get('name',''); opts = {'Bucket':name}; region = body.get('region','us-east-1')
+                if region != 'us-east-1': opts['CreateBucketConfiguration'] = {'LocationConstraint':region}
+                s3.create_bucket(**opts); return r(200, {'message':f'Bucket {name} created'})
+              if path == 'buckets' and method == 'GET':
+                return r(200, {'Buckets':[{'Name':b['Name'],'CreationDate':b['CreationDate'].isoformat()} for b in s3.list_buckets().get('Buckets',[])]})
+              if not path.startswith('buckets/'): return r(404, {'error':'Not found'})
+              bucket = path.split('/')[1]; sub = '/'.join(path.split('/')[2:])
+              if sub == 'objects' and method == 'GET':
+                p = {'Bucket':bucket,'MaxKeys':int(qs.get('maxKeys','50'))}
+                if qs.get('prefix'): p['Prefix'] = qs['prefix']
+                if qs.get('delimiter'): p['Delimiter'] = qs['delimiter']
+                if qs.get('continuationToken'): p['ContinuationToken'] = qs['continuationToken']
+                res = s3.list_objects_v2(**p)
+                return r(200, {'Contents':[{'Key':o['Key'],'Size':o['Size'],'StorageClass':o.get('StorageClass','STANDARD'),'LastModified':o['LastModified'].isoformat()} for o in res.get('Contents',[])],'CommonPrefixes':[px['Prefix'] for px in res.get('CommonPrefixes',[])],'IsTruncated':res.get('IsTruncated',False),'NextContinuationToken':res.get('NextContinuationToken')})
+              if sub == 'object-detail' and method == 'GET':
+                res = s3.head_object(Bucket=bucket, Key=qs.get('key','')); sc = res.get('StorageClass','STANDARD')
+                out = {'ContentLength':res['ContentLength'],'StorageClass':sc,'LastModified':res['LastModified'].isoformat(),'ETag':res.get('ETag',''),'ContentType':res.get('ContentType','')}
+                if sc == 'INTELLIGENT_TIERING':
+                  out['ArchiveStatus'] = res.get('ArchiveStatus','')
+                  try:
+                    tiers = s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id='AutoArchive').get('IntelligentTieringConfiguration',{}).get('Tierings',[])
+                    out['ITConfig'] = [{'AccessTier':t['AccessTier'],'Days':t['Days']} for t in tiers]
+                  except: out['ITConfig'] = []
+                return r(200, out)
+              if sub == 'download' and method == 'GET':
+                try: s3.get_bucket_cors(Bucket=bucket)
+                except: s3.put_bucket_cors(Bucket=bucket,CORSConfiguration={'CORSRules':[{'AllowedHeaders':['*'],'AllowedMethods':['GET','PUT','POST','DELETE','HEAD'],'AllowedOrigins':['*'],'MaxAgeSeconds':3600}]})
+                return r(200, {'url':s3.generate_presigned_url('get_object',Params={'Bucket':bucket,'Key':qs.get('key','')},ExpiresIn=3600)})
+              if sub == 'object' and method == 'DELETE':
+                s3.delete_object(Bucket=bucket, Key=qs.get('key','')); return r(200, {'message':'Deleted'})
+              if sub == '' and method == 'DELETE':
+                s3.delete_bucket(Bucket=bucket); return r(200, {'message':'Bucket deleted'})
+              if sub == 'change-tier' and method == 'POST':
+                sc = body.get('storageClass','STANDARD'); key = body.get('key','')
+                if key and not body.get('skipCopy'): s3.copy_object(Bucket=bucket,CopySource=f"{bucket}/{key}",Key=key,StorageClass=sc,MetadataDirective='COPY')
+                if sc == 'INTELLIGENT_TIERING' and body.get('archiveOptIn'):
+                  try: s3.put_bucket_intelligent_tiering_configuration(Bucket=bucket,Id='AutoArchive',IntelligentTieringConfiguration={'Id':'AutoArchive','Status':'Enabled','Tierings':[{'AccessTier':'ARCHIVE_ACCESS','Days':90},{'AccessTier':'DEEP_ARCHIVE_ACCESS','Days':180}]})
+                  except: pass
+                return r(200, {'message':f'Changed to {sc}'})
+              if sub == 'folder' and method == 'POST':
+                key = body.get('key','')
+                if not key.endswith('/'): key += '/'
+                s3.put_object(Bucket=bucket, Key=key, Body=b''); return r(200, {'message':'Folder created'})
+              if sub == 'upload-url' and method == 'POST':
+                key = body.get('key',''); ct = body.get('contentType','application/octet-stream'); sc = body.get('storageClass','STANDARD')
+                try: s3.get_bucket_cors(Bucket=bucket)
+                except: s3.put_bucket_cors(Bucket=bucket,CORSConfiguration={'CORSRules':[{'AllowedHeaders':['*'],'AllowedMethods':['GET','PUT','POST','DELETE','HEAD'],'AllowedOrigins':['*'],'MaxAgeSeconds':3600}]})
+                params = {'Bucket':bucket,'Key':key,'ContentType':ct}
+                if sc and sc != 'STANDARD': params['StorageClass'] = sc
+                return r(200, {'url':s3.generate_presigned_url('put_object',Params=params,ExpiresIn=3600)})
+              return r(404, {'error':f'Not found: {method} {path}'})
+            except Exception as e: return r(500, {'error':str(e)})
+
+  # ---- API Gateway ----
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${StackPrefix}-api'
+
+  ApiRes:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: api
+
+  ApiProxy:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !Ref ApiRes
+      PathPart: '{proxy+}'
+
+  ApiAny:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref ApiProxy
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFn.Arn}/invocations'
+
+  ApiOpts:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref ApiProxy
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFn.Arn}/invocations'
+
+  ApiDeploy:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [ApiAny, ApiOpts]
+    Properties:
+      RestApiId: !Ref Api
+      StageName: prod
+
+  ApiPerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*'
+
+  # ---- Website Deployer (Custom Resource) ----
+  DeployerFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${StackPrefix}-deployer'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 256
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json, boto3, urllib.request, os
+          s3c = boto3.client('s3')
+          def send(event, ctx, status, data={}):
+            body = json.dumps({'Status':status,'Reason':'See logs','PhysicalResourceId':ctx.log_stream_name,'StackId':event['StackId'],'RequestId':event['RequestId'],'LogicalResourceId':event['LogicalResourceId'],'Data':data}).encode()
+            urllib.request.urlopen(urllib.request.Request(event['ResponseURL'], data=body, headers={'Content-Type':'','Content-Length':len(body)}, method='PUT'))
+          def handler(event, ctx):
+            try:
+              bucket = event['ResourceProperties']['Bucket']
+              if event['RequestType'] == 'Delete':
+                try:
+                  objs = s3c.list_objects_v2(Bucket=bucket).get('Contents',[])
+                  if objs: s3c.delete_objects(Bucket=bucket, Delete={'Objects':[{'Key':o['Key']} for o in objs]})
+                except: pass
+                return send(event, ctx, 'SUCCESS')
+              base = event['ResourceProperties']['SourceURL']
+              for fname, ct in [('index.html','text/html'),('app.js','application/javascript'),('styles.css','text/css')]:
+                data = urllib.request.urlopen(base + '/' + fname).read()
+                s3c.put_object(Bucket=bucket, Key=fname, Body=data, ContentType=ct, CacheControl='no-cache')
+              send(event, ctx, 'SUCCESS', {'Result':'Deployed'})
+            except Exception as e:
+              print(e); send(event, ctx, 'FAILED')
+
+  DeployWebsite:
+    Type: Custom::WebsiteDeployer
+    DependsOn: [BucketPolicy]
+    Properties:
+      ServiceToken: !GetAtt DeployerFn.Arn
+      Bucket: !Ref WebsiteBucket
+      SourceURL: !Ref WebsiteSourceURL
+      Version: '1.0.0'
+
+Outputs:
+  WebsiteURL:
+    Description: S3 Browser URL
+    Value: !If
+      - HasCustomDomain
+      - !Sub 'https://${DomainName}'
+      - !Sub 'https://${CDN.DomainName}'
+  CloudFrontDomain:
+    Description: CloudFront distribution domain
+    Value: !GetAtt CDN.DomainName
+  CloudFrontDistributionId:
+    Description: CloudFront Distribution ID
+    Value: !Ref CDN
